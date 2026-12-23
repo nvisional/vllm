@@ -6154,6 +6154,88 @@ def test_sliding_window_chunk_with_null_block_is_not_stored(
     )
 
 
+@pytest.mark.parametrize("with_full_attention", [False, True], ids=["swa", "hybrid"])
+@pytest.mark.parametrize(
+    "retention_interval", [0, 36], ids=["replay_only", "sparse_interval"]
+)
+def test_sliding_window_unaligned_partial_null_chunk_is_not_stored(
+    request_runner, with_full_attention: bool, retention_interval: int
+):
+    """A partial-null chunk under sparse retention must not be stored when
+    a shorter-prefix consumer could load and read the missing block.
+    """
+    block_size = 4
+    spec_kwargs: dict[str, Any] = dict(
+        block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
+    )
+    swa_group = make_kv_cache_group(
+        ["swa"],
+        sliding_window_layer(**spec_kwargs, sliding_window=8 * block_size),
+    )
+    kv_cache_groups = (
+        [make_kv_cache_group(["full"], AttentionSpec(**spec_kwargs)), swa_group]
+        if with_full_attention
+        else [swa_group]
+    )
+    runner = request_runner(
+        block_size=block_size,
+        num_gpu_blocks=100,
+        async_scheduling=False,
+        blocks_per_chunk=3,
+        kv_cache_groups=kv_cache_groups,
+        retention_interval=retention_interval,
+    )
+
+    stored_keys: set[OffloadKey] = set()
+
+    def store(keys, positions, req_context, trigger):
+        stored_keys.update(keys)
+        return generate_store_output(keys)
+
+    runner.manager.lookup.side_effect = lambda key, req_context: (
+        LookupResult.HIT if key in stored_keys else LookupResult.MISS
+    )
+
+    prompt_a = [0] * (9 * block_size + 1)
+
+    # Request A populates the GPU prefix cache without storing to CPU.
+    runner.manager.prepare_store.side_effect = (
+        lambda keys, positions, req_context, trigger, **_: generate_store_output([])
+    )
+    runner.new_request(token_ids=prompt_a)
+    runner.run(decoded_tokens=[EOS_TOKEN_ID])
+
+    # Request B gets a 9-block GPU hit: SWA block 0 is null (outside B's
+    # 8-block window). SWA chunk 0 must not be stored because block 0 is
+    # readable by shorter prefixes; chunks 1 and 2 are complete.
+    runner.manager.prepare_store.side_effect = store
+    runner.new_request(token_ids=prompt_a)
+    if with_full_attention:
+        expected_b_stored = tuple((0, b) for b in range(9)) + tuple(
+            (1, b) for b in range(3, 9)
+        )
+    else:
+        expected_b_stored = tuple(range(3, 9))
+    runner.run(decoded_tokens=[EOS_TOKEN_ID], expected_stored=expected_b_stored)
+
+    # After GPU eviction, Request C shares 6 blocks (chunks 0..1) and needs
+    # block 0. Because SWA chunk 0 was not stored, C must not load from CPU.
+    runner.scheduler.reset_prefix_cache()
+    prompt_c = [0] * (6 * block_size) + [2] * (block_size + 1)
+    runner.new_request(token_ids=prompt_c)
+    if with_full_attention:
+        expected_c_stored = tuple((0, b) for b in range(6)) + tuple(
+            (1, b) for b in range(6)
+        )
+    else:
+        expected_c_stored = tuple(range(6))
+    runner.run(
+        decoded_tokens=[EOS_TOKEN_ID],
+        expected_loaded=(),
+        expected_stored=expected_c_stored,
+    )
+
+
 def test_single_block_window_retries_last_store(request_runner):
     block_size = 4
     runner = request_runner(

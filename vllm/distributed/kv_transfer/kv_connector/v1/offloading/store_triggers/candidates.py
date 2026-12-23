@@ -143,6 +143,7 @@ def select_store_candidates(
                 end_chunk_idx=num_chunks,
                 final_segment_end_chunk_idx=prompt_horizon_chunks,
                 reachable_boundaries=reachable_boundaries,
+                retention_interval=config.retention_interval,
             )
 
         for abs_chunk_idx in iter_store_chunks(
@@ -377,24 +378,41 @@ def iter_store_chunks(
         end_chunk_idx=end_chunk_idx,
         final_segment_end_chunk_idx=final_segment_end_chunk_idx,
         reachable_boundaries=reachable_boundaries,
+        retention_interval=config.retention_interval,
     )
+    # Under sparse retention block_mask only covers this request's boundaries,
+    # but a shorter-prefix request can load the same key, so judge null pages
+    # by the dense readability mask.
+    readable_mask = block_mask
+    readable_mask_loaded = config.retention_interval is None
 
     for chunk_idx in range(start_chunk_idx, end_chunk_idx):
         start = chunk_idx * blocks_per_chunk
         if block_ids[start + blocks_per_chunk - 1] == 0:
             continue
-        # The mask is relative to the selected range. A null page outside
-        # the reachable window is a placeholder, not a missing KV block.
         offset = (chunk_idx - start_chunk_idx) * blocks_per_chunk
         if block_mask is not None and not any(
             block_mask[offset + b] for b in range(blocks_per_chunk)
         ):
             continue
-        if any(
-            block_ids[start + b] == 0 and (block_mask is None or block_mask[offset + b])
-            for b in range(blocks_per_chunk)
-        ):
-            continue
+        if any(block_ids[start + b] == 0 for b in range(blocks_per_chunk - 1)):
+            if not readable_mask_loaded:
+                readable_mask = _reachable_store_block_mask(
+                    config=config,
+                    group_config=group_config,
+                    start_chunk_idx=start_chunk_idx,
+                    end_chunk_idx=end_chunk_idx,
+                    final_segment_end_chunk_idx=None,
+                    reachable_boundaries=(),
+                    retention_interval=None,
+                )
+                readable_mask_loaded = True
+            if any(
+                block_ids[start + b] == 0
+                and (readable_mask is None or readable_mask[offset + b])
+                for b in range(blocks_per_chunk - 1)
+            ):
+                continue
         yield chunk_idx
 
 
@@ -405,6 +423,8 @@ def _reachable_store_block_mask(
     end_chunk_idx: int,
     final_segment_end_chunk_idx: int | None,
     reachable_boundaries: tuple[int, ...],
+    *,
+    retention_interval: int | None,
 ) -> list[bool] | None:
     """Build the block mask for a range of candidate offload chunks."""
     blocks_per_chunk = config.blocks_per_chunk
@@ -428,7 +448,7 @@ def _reachable_store_block_mask(
         alignment_tokens=config.alignment_tokens,
         block_size=group_config.block_size,
         manager_config=manager_config,
-        retention_interval=config.retention_interval,
+        retention_interval=retention_interval,
         reachable_boundaries=reachable_boundaries,
         dcp_world_size=config.dcp_world_size,
         final_segment_end_block=(
