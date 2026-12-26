@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import weakref
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from operator import attrgetter
 from typing import Any
 
@@ -894,7 +894,31 @@ class BlockPool:
             block = self.blocks[block_id]
             self._maybe_evict_cached_block(block)
 
-    def reset_prefix_cache(self) -> bool:
+    def can_reset_prefix_cache(
+        self, fenced_block_ref_counts: Mapping[int, int] | None = None
+    ) -> bool:
+        num_used_blocks = self.num_gpu_blocks - self.get_num_free_blocks()
+        num_fenced = len(fenced_block_ref_counts) if fenced_block_ref_counts else 0
+        # The null block is always marked as used; any other used block must be
+        # accounted for with its exact fenced ref_cnt.
+        if num_used_blocks != 1 + num_fenced or (
+            fenced_block_ref_counts
+            and any(
+                self.blocks[block_id].ref_cnt != ref_cnt
+                for block_id, ref_cnt in fenced_block_ref_counts.items()
+            )
+        ):
+            logger.warning(
+                "Failed to reset prefix cache because some "
+                "blocks (%d) are not freed yet",
+                num_used_blocks - 1,
+            )
+            return False
+        return True
+
+    def reset_prefix_cache(
+        self, fenced_block_ref_counts: Mapping[int, int] | None = None
+    ) -> bool:
         """Reset prefix cache. This function may be used in RLHF
         flows to invalidate prefix caching after the weights are updated,
         or used for resetting prefix caching status for benchmarking.
@@ -904,13 +928,7 @@ class BlockPool:
             False otherwise.
 
         """
-        num_used_blocks = self.num_gpu_blocks - self.get_num_free_blocks()
-        if num_used_blocks != 1:  # The null block is always marked as used
-            logger.warning(
-                "Failed to reset prefix cache because some "
-                "blocks (%d) are not freed yet",
-                num_used_blocks - 1,
-            )
+        if not self.can_reset_prefix_cache(fenced_block_ref_counts):
             return False
 
         # Remove all hashes so that no new blocks will hit. Clear in place: a

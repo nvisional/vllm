@@ -644,3 +644,256 @@ def test_residency_updates_persist_by_state_row():
 
     assert table[0, [0, 2]].tolist() == [[4, 5, 0, 0], [1, 0, 3, 6]]
     assert table[1, [0, 2]].tolist() == [[14, 15, 0, 0], [11, 0, 13, 16]]
+
+
+def test_reset_prefix_cache_with_inflight_hisparse_writebacks(tmp_path):
+    """reset_prefix_cache succeeds while HiSparse write-backs are in flight.
+
+    Running requests must still block reset when reset_running_requests=False;
+    when reset_running_requests=True, preemption + reset must succeed without
+    crashing, and late completion of pre-reset transfers must release blocks
+    cleanly without publishing stale hashes.
+    """
+    import json
+
+    from vllm.config import (
+        CacheConfig,
+        KVTransferConfig,
+        ModelConfig,
+        SchedulerConfig,
+        VllmConfig,
+    )
+    from vllm.sampling_params import SamplingParams
+    from vllm.utils.hashing import get_hash_fn_by_name
+    from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+    from vllm.v1.core.sched.scheduler import Scheduler
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        HiSparseDeviceManager,
+        HiSparseHostManager,
+        HiSparseHotManager,
+    )
+    from vllm.v1.kv_cache_interface import (
+        AttentionSpec,
+        HiSparseHotPageSpec,
+        HiSparsePageSpec,
+        KVCacheConfig,
+        KVCacheGroup,
+        ManagerConfig,
+    )
+    from vllm.v1.request import Request
+    from vllm.v1.structured_output import StructuredOutputManager
+
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": ["LlamaForCausalLM"],
+                "model_type": "llama",
+                "num_hidden_layers": 2,
+                "hidden_size": 128,
+                "num_attention_heads": 2,
+                "num_key_value_heads": 1,
+                "intermediate_size": 256,
+                "max_position_embeddings": 512,
+                "vocab_size": 128,
+                "bos_token_id": 1,
+                "eos_token_id": 2,
+                "tie_word_embeddings": False,
+                "torch_dtype": "float16",
+            }
+        )
+    )
+
+    hash_fn = get_hash_fn_by_name("sha256")
+    init_none_hash(hash_fn)
+
+    model_cfg = ModelConfig(
+        model=str(tmp_path),
+        tokenizer=str(tmp_path),
+        tokenizer_mode="auto",
+        trust_remote_code=False,
+        dtype="float16",
+        seed=0,
+        max_model_len=256,
+        runner="generate",
+        skip_tokenizer_init=True,
+    )
+    cache_cfg = CacheConfig(
+        block_size=16, enable_prefix_caching=True, gpu_memory_utilization=0.5
+    )
+    cache_cfg.num_gpu_blocks = 16
+    sched_cfg = SchedulerConfig(
+        max_num_batched_tokens=256,
+        max_num_seqs=4,
+        max_model_len=256,
+        async_scheduling=False,
+        enable_chunked_prefill=True,
+        is_encoder_decoder=False,
+    )
+    vllm_cfg = VllmConfig(
+        model_config=model_cfg, cache_config=cache_cfg, scheduler_config=sched_cfg
+    )
+    vllm_cfg.kv_transfer_config = KVTransferConfig(
+        kv_connector="HiSparseConnector", kv_role="kv_both"
+    )
+
+    host_spec = AttentionSpec(
+        block_size=16, num_kv_heads=2, head_size=32, dtype=torch.float16
+    )
+    dev_spec = HiSparsePageSpec(block_size=16, page_size=16 * 2 * 32 * 2)
+    hot_spec = HiSparseHotPageSpec(block_size=16, page_size=16 * 2 * 32 * 2)
+    kv_cfg = KVCacheConfig(
+        num_blocks=16,
+        kv_cache_tensors=[],
+        hisparse_host_num_blocks=16,
+        kv_cache_groups=[
+            KVCacheGroup(
+                kv_cache_specs={"l0.h": host_spec},
+                manager_config=ManagerConfig(
+                    HiSparseHostManager, HiSparseHostManager.Params()
+                ),
+                block_size=16,
+                host_resident=True,
+            ),
+            KVCacheGroup(
+                kv_cache_specs={"l0.d": dev_spec},
+                manager_config=ManagerConfig(
+                    HiSparseDeviceManager, HiSparseDeviceManager.Params()
+                ),
+                block_size=16,
+                host_resident=False,
+            ),
+            KVCacheGroup(
+                kv_cache_specs={"l0.hot": hot_spec},
+                manager_config=ManagerConfig(
+                    HiSparseHotManager,
+                    HiSparseHotManager.Params(blocks_per_request=2),
+                ),
+                block_size=16,
+                host_resident=False,
+            ),
+        ],
+    )
+
+    sched = Scheduler(
+        vllm_config=vllm_cfg,
+        kv_cache_config=kv_cfg,
+        structured_output_manager=StructuredOutputManager(vllm_cfg),
+        block_size=16,
+    )
+    req = Request(
+        request_id="r0",
+        prompt_token_ids=list(range(48)),
+        sampling_params=SamplingParams(max_tokens=2),
+        pooling_params=None,
+        block_hasher=get_request_block_hasher(16, hash_fn),
+    )
+    sched.add_request(req)
+    sched.schedule()
+
+    coord = get_hisparse_coordinator(sched.kv_cache_manager)
+    assert coord.host_manager is not None
+    host_pool = coord.host_manager.block_pool
+    gpu_pool = coord.gpu_pool
+    transfer_ids = list(coord.pending_transfers)
+    assert len(transfer_ids) == 3
+
+    # With r0 still running, reset_running_requests=False must fail.
+    assert sched.reset_prefix_cache(reset_running_requests=False) is False
+    assert len(sched.running) == 1
+    assert len(sched.waiting) == 0
+
+    # With reset_running_requests=True, r0 is preempted and reset succeeds.
+    assert sched.reset_prefix_cache(reset_running_requests=True) is True
+    assert len(sched.running) == 0
+    assert len(sched.waiting) == 1
+    assert len(host_pool.cached_block_hash_to_block) == 0
+    assert len(gpu_pool.cached_block_hash_to_block) == 0
+
+    # Completing pre-reset transfers releases fenced blocks without publishing.
+    counts = {tid: 1 for tid in transfer_ids}
+    coord.update_transfers(enqueued_counts=counts, completed_counts=counts)
+    assert not coord.pending_transfers
+    assert gpu_pool.get_num_free_blocks() == 15
+    assert host_pool.get_num_free_blocks() == 15
+    assert len(host_pool.cached_block_hash_to_block) == 0
+
+    # Re-scheduling r0 works cleanly with no stale prefix cache hits.
+    output = sched.schedule()
+    assert len(sched.running) == 1
+    assert output.scheduled_new_reqs[0].num_computed_tokens == 0
+
+
+def test_reset_prefix_cache_cancels_finished_request_pending_publication():
+    """Resetting while a finished request awaits write-back drops its publication."""
+    from tests.v1.core.test_prefix_caching import (
+        HISPARSE_BLOCK_SIZE,
+        make_hisparse_kv_cache_manager,
+        make_request,
+        sha256,
+    )
+    from vllm.v1.core.kv_cache_utils import init_none_hash
+    from vllm.v1.request import RequestStatus
+
+    init_none_hash(sha256)
+    manager = make_hisparse_kv_cache_manager(16, host_num_blocks=16)
+    coord = get_hisparse_coordinator(manager)
+    assert coord.host_manager is not None
+    host_pool = coord.host_manager.block_pool
+    gpu_pool = coord.gpu_pool
+
+    req = make_request(
+        "r_done", list(range(3 * HISPARSE_BLOCK_SIZE)), HISPARSE_BLOCK_SIZE, sha256
+    )
+    assert manager.allocate_slots(req, num_new_tokens=3 * HISPARSE_BLOCK_SIZE)
+    coord.plan_write_backs(req.request_id, 3 * HISPARSE_BLOCK_SIZE)
+    coord.publish_when_host_synced(
+        req, 3 * HISPARSE_BLOCK_SIZE, None, replay_boundaries=()
+    )
+    transfer_ids = list(coord.pending_transfers)
+    assert len(transfer_ids) == 3
+
+    # Finish and free while write-backs are still in flight.
+    req.status = RequestStatus.FINISHED_STOPPED
+    manager.free(req)
+    first_pending = coord.pending_transfers[transfer_ids[0]]
+    assert first_pending.request_state.pending_publication is not None
+    assert (
+        first_pending.request_state.pending_publication.deferred_free_host_blocks
+        is not None
+    )
+
+    assert manager.reset_prefix_cache() is True
+    assert first_pending.request_state.pending_publication is None
+    # Idempotent while transfers are still in flight.
+    assert manager.reset_prefix_cache() is True
+
+    # Late completion must free remaining leases without publishing stale hashes.
+    counts = {tid: 1 for tid in transfer_ids}
+    coord.update_transfers(enqueued_counts=counts, completed_counts=counts)
+    assert not coord.pending_transfers
+    assert gpu_pool.get_num_free_blocks() == 15
+    assert host_pool.get_num_free_blocks() == 15
+    assert len(host_pool.cached_block_hash_to_block) == 0
+
+
+def test_reset_prefix_cache_with_retained_host_cow_copies():
+    """Resetting succeeds while host CoW copies are retained for the worker."""
+    from tests.v1.core.test_prefix_caching import (
+        make_hisparse_kv_cache_manager,
+        sha256,
+    )
+    from vllm.v1.core.kv_cache_utils import init_none_hash
+
+    init_none_hash(sha256)
+    manager = make_hisparse_kv_cache_manager(16, host_num_blocks=16)
+    coord = get_hisparse_coordinator(manager)
+    assert coord.host_manager is not None
+    host_pool = coord.host_manager.block_pool
+
+    src_block, dst_block = host_pool.get_new_blocks(2)
+    coord._retained_cow_copies[dst_block.block_id] = (src_block, dst_block)
+
+    assert manager.reset_prefix_cache() is True
+    coord.free_completed_host_cow_copies([dst_block.block_id])
+    assert not coord._retained_cow_copies
+    assert host_pool.get_num_free_blocks() == 15

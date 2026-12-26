@@ -766,6 +766,10 @@ class SingleTypeKVCacheManager(ABC):
         """Cache blocks that are only retained once the request is freed."""
         return None
 
+    def get_fenced_blocks(self) -> Iterable[KVCacheBlock]:
+        """Blocks still leased by in-flight async transfers in this pool."""
+        return ()
+
     def reset_prefix_cache(self) -> None:
         """Reset any per-manager prefix-cache metadata."""
         return None
@@ -3201,6 +3205,16 @@ class HiSparseHostManager(FullAttentionManager):
         self._pending_cow_copies = []
         return copies
 
+    def get_fenced_blocks(self) -> Iterable[KVCacheBlock]:
+        if self.coordinator is None:
+            return ()
+        return self.coordinator.get_fenced_host_blocks()
+
+    def reset_prefix_cache(self) -> None:
+        super().reset_prefix_cache()
+        if self.coordinator is not None:
+            self.coordinator.reset_prefix_cache()
+
     def get_num_blocks_to_allocate(
         self,
         request_id: str,
@@ -3564,6 +3578,11 @@ class HiSparseDeviceManager(_HiSparseAuxiliaryManager):
         new_blocks = self.block_pool.get_new_blocks(num_new_blocks)
         req_blocks.extend(new_blocks)
         return new_blocks
+
+    def get_fenced_blocks(self) -> Iterable[KVCacheBlock]:
+        if self.coordinator is None:
+            return ()
+        return self.coordinator.get_fenced_device_blocks(self)
 
     def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
         assert self.coordinator is not None

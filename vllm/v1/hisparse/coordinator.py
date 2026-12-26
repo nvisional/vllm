@@ -988,6 +988,52 @@ class HiSparseCoordinator:
             or self._retained_cow_copies
         )
 
+    def get_fenced_host_blocks(self) -> list[KVCacheBlock]:
+        blocks: list[KVCacheBlock] = []
+        seen_states: set[int] = set()
+        for pending in self.pending_transfers.values():
+            blocks.append(pending.host_block)
+            state = pending.request_state
+            state_id = id(state)
+            if state_id not in seen_states:
+                seen_states.add(state_id)
+                publication = state.pending_publication
+                if (
+                    publication is not None
+                    and publication.deferred_free_host_blocks is not None
+                ):
+                    blocks.extend(publication.deferred_free_host_blocks)
+        for source_block, cow_block in self._retained_cow_copies.values():
+            blocks.append(source_block)
+            blocks.append(cow_block)
+        return blocks
+
+    def get_fenced_device_blocks(
+        self, manager: HiSparseDeviceManager
+    ) -> list[KVCacheBlock]:
+        idx = self.device_managers.index(manager)
+        return [
+            pending.device_blocks[idx]
+            for pending in self.pending_transfers.values()
+            if not pending.enqueue_applied
+        ]
+
+    def reset_prefix_cache(self) -> None:
+        self.gpu_copies.clear()
+        self._gpu_copy_by_block.clear()
+        deferred_host_blocks: list[KVCacheBlock] = []
+        for pending in self.pending_transfers.values():
+            publication = pending.request_state.pending_publication
+            if publication is not None:
+                if publication.deferred_free_host_blocks is not None:
+                    deferred_host_blocks.extend(
+                        reversed(publication.deferred_free_host_blocks)
+                    )
+                pending.request_state.pending_publication = None
+        if deferred_host_blocks:
+            assert self.host_manager is not None
+            self.host_manager.block_pool.free_blocks(deferred_host_blocks)
+
     def update_transfers(
         self,
         enqueued_counts: Mapping[int, int],

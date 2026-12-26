@@ -387,11 +387,19 @@ class KVCacheCoordinator(ABC):
 
     def reset_prefix_cache(self) -> bool:
         """Reset each manager's pool once."""
-        pools = dict.fromkeys(
-            manager.block_pool for manager in self.single_type_managers
-        )
-        if not all([pool.reset_prefix_cache() for pool in pools]):
+        fenced_by_pool: dict[BlockPool, dict[int, int]] = {}
+        for manager in self.single_type_managers:
+            counts = fenced_by_pool.setdefault(manager.block_pool, {})
+            for block in manager.get_fenced_blocks():
+                if not block.is_null:
+                    counts[block.block_id] = counts.get(block.block_id, 0) + 1
+        if not all(
+            pool.can_reset_prefix_cache(counts)
+            for pool, counts in fenced_by_pool.items()
+        ):
             return False
+        for pool, counts in fenced_by_pool.items():
+            pool.reset_prefix_cache(fenced_block_ref_counts=counts)
         for manager in self.single_type_managers:
             manager.reset_prefix_cache()
         return True
